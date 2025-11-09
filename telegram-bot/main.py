@@ -254,17 +254,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
     await update.message.reply_text(help_text)
 
-def main():
+def run_telegram_bot():
     try:
-        app = ApplicationBuilder().token(TELEGRAM_API_KEY).build()
-        app.add_handler(CommandHandler("start", start))
-        app.add_handler(CommandHandler("help", help_command))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+        telegram_app = ApplicationBuilder().token(TELEGRAM_API_KEY).build()
+        telegram_app.add_handler(CommandHandler("start", start))
+        telegram_app.add_handler(CommandHandler("help", help_command))
+        telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
         print("Fact Checker Bot is running...")
-        app.run_polling(drop_pending_updates=True)
+        telegram_app.run_polling(drop_pending_updates=True)
     except Exception as e:
         print(f"Bot error: {e}")
 
 if __name__ == "__main__":
-    app.run(port=5000)  # Ensure this port is not in use
+    print("Starting Flask API server on port 5000...")
+    app.run(host='0.0.0.0', port=5000, debug=True)

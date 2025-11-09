@@ -11,3 +11,9 @@ beautifulsoup4
 fastapi
 uvicorn
 pydantic
+flask
+flask-cors
+httpx
+trafilatura
+transformers
+torch

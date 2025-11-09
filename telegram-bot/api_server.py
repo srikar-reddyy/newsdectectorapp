@@ -1,0 +1,185 @@
+import os
+import traceback
+from datetime import datetime
+import asyncio
+import httpx
+import trafilatura
+from dotenv import load_dotenv
+from google import genai
+from googleapiclient.discovery import build
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+
+# Load environment variables
+load_dotenv('.env')
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+GOOGLE_CSE_ID = os.getenv("GOOGLE_CSE_ID")
+
+# Initialize Gemini
+genai_client = genai.Client(api_key=GEMINI_API_KEY)
+genai_client.generation_config = genai.types.GenerationConfig(
+    response_mime_type="text/plain"
+)
+
+app = Flask(__name__)
+CORS(app)  # Enable CORS for all routes
+
+@app.route('/api/analyze', methods=['POST'])
+def analyze_claim():
+    data = request.json
+    claim = data.get('claim', '')
+    
+    if not claim:
+        return jsonify({'error': 'Claim is required'}), 400
+
+    try:
+        search_results = asyncio.run(get_search_results(claim))
+        analysis = asyncio.run(analyze_sources(claim, search_results))
+        return jsonify({'analysis': analysis})
+    except Exception as e:
+        print(f"Error during analysis: {e}")
+        traceback.print_exc()
+        return jsonify({'error': 'Sorry, I couldn\'t process your request. Please try again later.'}), 500
+
+async def scrape_webpage(url: str) -> str:
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, timeout=10)
+            text = trafilatura.extract(response.text)
+            
+            if text:
+                return text[:4000] if len(text) > 4000 else text
+            return ""
+            
+    except Exception as e:
+        print(f"Error scraping {url}: {e}")
+        return ""
+
+def summarize_text(text: str, max_length: int = 1000) -> str:
+    if len(text) <= max_length:
+        return text
+        
+    truncated = text[:max_length]
+    last_period = truncated.rfind('.')
+    if last_period > 0:
+        return truncated[:last_period + 1]
+    return truncated
+
+async def get_search_results(claim: str) -> str:
+    try:
+        print(f"\n=== Searching Google for: {claim} ===")
+        all_results = "Source Content:\n\n"
+        
+        try:
+            service = build(
+                "customsearch", "v1",
+                developerKey=GOOGLE_API_KEY
+            )
+            
+            search_results = service.cse().list(
+                q=f"{claim}",
+                cx=GOOGLE_CSE_ID,
+                num=4,
+                fields="items(title,link)"
+            ).execute()
+            
+            if 'items' in search_results:
+                urls = [item.get('link', '') for item in search_results['items']]
+                
+                print(f"Found {len(urls)} URLs to scrape:")
+                for url in urls:
+                    print(f"- {url}")
+                
+                scraping_tasks = [scrape_webpage(url) for url in urls]
+                contents = await asyncio.gather(*scraping_tasks, return_exceptions=True)
+                
+                successful_scrapes = 0
+                for i, (item, content) in enumerate(zip(search_results['items'], contents), 1):
+                    if isinstance(content, Exception) or not content:
+                        print(f"Failed to scrape source {i}")
+                        continue
+                    
+                    print(f"Successfully scraped source {i} with {len(content)} characters")
+                    title = item.get('title', '').replace('\n', ' ')
+                    source = item.get('link', '').split('//')[1].split('/')[0] if '//' in item.get('link', '') else item.get('link', '')
+                    
+                    all_results += f"\n=== Source {i}: [{source}] {title} ===\n"
+                    all_results += f"{content}\n"
+                    all_results += "\n---\n"
+                    successful_scrapes += 1
+            
+            print(f"Successfully processed {successful_scrapes} sources")
+            if successful_scrapes == 0:
+                return "Error: Could not retrieve any valid content from sources."
+                
+            return all_results if len(all_results) > 30 else "No relevant content found."
+            
+        except Exception as e:
+            print(f"Search error: {e}")
+            traceback.print_exc()
+            return f"Error performing search: {str(e)}"
+        
+    except Exception as e:
+        print(f"Critical error in search: {e}")
+        traceback.print_exc()
+        return "Error gathering results."
+
+async def analyze_sources(claim: str, search_results: str) -> str:
+    try:
+        current_time = datetime.now().strftime("%B %d, %Y")
+        print(f"Starting source analysis for claim: {claim}")
+        
+        if len(search_results) > 4000:
+            search_results = summarize_text(search_results, max_length=4000)
+            print("Summarized search results for analysis")
+        
+        prompt = (
+            f"Current Date: {current_time}\n\n"
+            f"Review these source contents regarding the following claim and provide a clear analysis.\n\n"
+            f"CLAIM: {claim}\n\n"
+            f"SOURCE CONTENTS:\n{search_results}\n\n"
+            f"INSTRUCTIONS:\n"
+            f"1. Carefully analyze what each source says about the specific claim\n"
+            f"2. Look for concrete evidence, numbers, and verifiable facts\n"
+            f"3. Compare information across sources\n"
+            f"4. Consider the reliability and recency of sources\n"
+            f"5. Based SOLELY on the available source content, provide a clear verdict\n\n"
+            f"FORMAT YOUR RESPONSE AS:\n"
+            f"VERDICT: Choose ONE of these options based on the evidence:\n"
+            f"- CONFIRMED (when multiple reliable sources clearly support the claim)\n"
+            f"- FALSE (when multiple reliable sources clearly contradict the claim)\n"
+            f"- PARTIALLY TRUE (when some aspects are true but others are not)\n"
+            f"- UNVERIFIABLE (ONLY if sources don't provide enough evidence)\n\n"
+            f"EVIDENCE:\n[20-30 words as a list of specific facts, numbers, and quotes from sources that support your verdict]\n\n"
+            f"SOURCE SUMMARY:\n[20 word summary of what each source says]\n\n"
+            f"Be decisive when evidence is clear. Choose UNVERIFIABLE only as a last resort when sources truly don't address the claim."
+        )
+        
+        print("Requesting Gemini analysis...")
+        response = genai_client.models.generate_content(
+            model="gemini-2.0-flash",
+            contents=prompt
+        )
+        
+        if not response:
+            return "Unable to analyze sources."
+
+        analysis = response.text.strip()
+        formatted_response = (
+            "📊 SOURCE ANALYSIS:\n\n" +
+            analysis.replace("VERDICT:", "📍 VERDICT:").
+            replace("EVIDENCE:", "\n📚 EVIDENCE:").
+            replace("SOURCE SUMMARY:", "\n📋 SOURCE SUMMARY:")
+        )
+        
+        return formatted_response
+
+    except Exception as e:
+        print(f"Error in analysis: {e}")
+        traceback.print_exc()
+        return "Error analyzing sources."
+
+if __name__ == "__main__":
+    print("Starting Flask API server on port 5000...")
+    app.run(host='0.0.0.0', port=5000, debug=True)
